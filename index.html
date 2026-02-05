@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AI Tennis Coach - Web Edition</title>
+    <style>
+        body {
+            margin: 0;
+            background-color: #000;
+            color: white;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            overflow: hidden;
+            /* 防止滚动 */
+        }
+
+        #container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        /* 视频层：隐藏原始视频，只显示Canvas */
+        video {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            /* 镜像翻转，如果需要 */
+            opacity: 0;
+            /* 隐藏视频元素，我们把视频画在Canvas上 */
+        }
+
+        /* 画布层：绘制视频帧 + AI骨架 */
+        canvas {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 10;
+            background: rgba(0, 0, 0, 0.6);
+            padding: 10px;
+            border-radius: 8px;
+            pointer-events: none;
+            /* 让点击穿透 */
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 20px;
+            color: #00ff00;
+            text-align: center;
+        }
+
+        #start-btn {
+            position: absolute;
+            bottom: 50px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 15px 30px;
+            background: #00ff00;
+            color: black;
+            border: none;
+            border-radius: 30px;
+            font-size: 18px;
+            font-weight: bold;
+            z-index: 20;
+            display: none;
+            /* 加载完再显示 */
+            cursor: pointer;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="container">
+        <div id="loading">正在加载 AI 模型...<br>请稍候</div>
+        <video id="webcam" playsinline></video>
+        <canvas id="output_canvas"></canvas>
+
+        <div id="ui-layer">
+            <div style="font-size: 14px; color: #ccc;">状态监控</div>
+            <div id="status-text" style="font-size: 24px; font-weight: bold; color: yellow;">准备中...</div>
+            <div id="angle-text" style="font-size: 18px; margin-top: 5px;">手肘角度: 0°</div>
+        </div>
+
+        <button id="start-btn">开启 AI 教练 (后置镜头)</button>
+    </div>
+
+    <script type="module">
+        import {
+            PoseLandmarker,
+            FilesetResolver,
+            DrawingUtils
+        } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0";
+
+        const video = document.getElementById("webcam");
+        const canvasElement = document.getElementById("output_canvas");
+        const canvasCtx = canvasElement.getContext("2d");
+        const startBtn = document.getElementById("start-btn");
+        const loadingDiv = document.getElementById("loading");
+        const statusText = document.getElementById("status-text");
+        const angleText = document.getElementById("angle-text");
+
+        let poseLandmarker = undefined;
+        let runningMode = "VIDEO";
+        let lastVideoTime = -1;
+        let angleHistory = []; // 用于平滑
+
+        // === 1. 初始化 AI 模型 ===
+        const createPoseLandmarker = async () => {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+            );
+            poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task`,
+                    delegate: "GPU"
+                },
+                runningMode: runningMode,
+                numPoses: 1
+            });
+            loadingDiv.style.display = "none";
+            startBtn.style.display = "block";
+        };
+        createPoseLandmarker();
+
+        // === 2. 摄像头控制 ===
+        function enableCam() {
+            if (!poseLandmarker) {
+                console.log("Wait! poseLandmarker not loaded yet.");
+                return;
+            }
+
+            // constraints: environment = 后置摄像头
+            const constraints = {
+                video: {
+                    facingMode: "environment",
+                    width: { ideal: 1280 },
+                    height: { ideal: 720 }
+                }
+            };
+
+            navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", predictWebcam);
+                startBtn.style.display = "none"; // 隐藏按钮
+            });
+        }
+        startBtn.addEventListener("click", enableCam);
+
+        // === 3. 数学计算工具 ===
+        function calculateAngle(a, b, c) {
+            // MediaPipe Web 返回的是归一化坐标(0~1)，直接计算即可
+            const radians = Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(a.y - b.y, a.x - b.x);
+            let angle = Math.abs(radians * 180.0 / Math.PI);
+            if (angle > 180.0) angle = 360 - angle;
+            return angle;
+        }
+
+        // 简单的平滑滤波
+        function smoothValue(newVal) {
+            angleHistory.push(newVal);
+            if (angleHistory.length > 5) angleHistory.shift();
+            const sum = angleHistory.reduce((a, b) => a + b, 0);
+            return sum / angleHistory.length;
+        }
+
+        // === 4. 绘图工具 (霓虹特效) ===
+        function drawNeonLine(ctx, start, end, color) {
+            // 光晕
+            ctx.beginPath();
+            ctx.moveTo(start.x * canvasElement.width, start.y * canvasElement.height);
+            ctx.lineTo(end.x * canvasElement.width, end.y * canvasElement.height);
+            ctx.lineWidth = 10;
+            ctx.strokeStyle = color.replace(')', ', 0.3)').replace('rgb', 'rgba'); // 半透明
+            ctx.lineCap = "round";
+            ctx.stroke();
+
+            // 核心实线
+            ctx.beginPath();
+            ctx.moveTo(start.x * canvasElement.width, start.y * canvasElement.height);
+            ctx.lineTo(end.x * canvasElement.width, end.y * canvasElement.height);
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = color;
+            ctx.stroke();
+        }
+
+        // === 5. 核心循环 ===
+        async function predictWebcam() {
+            // 调整 Canvas 尺寸匹配视频
+            if (canvasElement.width !== video.videoWidth || canvasElement.height !== video.videoHeight) {
+                canvasElement.width = video.videoWidth;
+                canvasElement.height = video.videoHeight;
+            }
+
+            let startTimeMs = performance.now();
+
+            // 绘制原始视频到底层
+            canvasCtx.drawImage(video, 0, 0, canvasElement.width, canvasElement.height);
+
+            if (lastVideoTime !== video.currentTime) {
+                lastVideoTime = video.currentTime;
+                // AI 推理
+                const result = poseLandmarker.detectForVideo(video, startTimeMs);
+
+                if (result.landmarks && result.landmarks.length > 0) {
+                    const landmarks = result.landmarks[0];
+
+                    // 提取关键点 (索引和 Python 版 MediaPipe 是一样的)
+                    // 12:右肩, 14:右肘, 16:右腕
+                    const r_shoulder = landmarks[12];
+                    const r_elbow = landmarks[14];
+                    const r_wrist = landmarks[16];
+
+                    // 计算角度
+                    const rawAngle = calculateAngle(r_shoulder, r_elbow, r_wrist);
+                    const smoothAngle = smoothValue(rawAngle);
+
+                    // 逻辑判定 (复刻 Python 逻辑)
+                    let color = "rgb(0, 255, 255)"; // 默认青色
+                    let status = "准备";
+
+                    // 简单判定：手腕 x 坐标超过肩膀 (注意 Web 坐标系原点在左上角)
+                    // 镜像翻转问题：如果用前置镜头，逻辑可能要反过来；这里以后置镜头为主
+
+                    if (r_wrist.x < r_shoulder.x) { // 视屏中向左挥拍(画面右侧到左侧)
+                        if (smoothAngle < 110) {
+                            status = "夹大臂 (T-Rex)";
+                            color = "rgb(255, 0, 0)";
+                        } else if (smoothAngle > 170) {
+                            status = "手臂僵直";
+                            color = "rgb(255, 0, 255)";
+                        } else {
+                            status = "完美伸展";
+                            color = "rgb(0, 255, 0)";
+                        }
+                    }
+
+                    // 更新 UI
+                    statusText.innerText = status;
+                    statusText.style.color = color;
+                    angleText.innerText = `手肘角度: ${Math.round(smoothAngle)}°`;
+
+                    // 绘制骨架
+                    drawNeonLine(canvasCtx, r_shoulder, r_elbow, color);
+                    drawNeonLine(canvasCtx, r_elbow, r_wrist, color);
+
+                    // 画圆点
+                    canvasCtx.fillStyle = color;
+                    canvasCtx.beginPath();
+                    canvasCtx.arc(r_elbow.x * canvasElement.width, r_elbow.y * canvasElement.height, 8, 0, 2 * Math.PI);
+                    canvasCtx.fill();
+                }
+            }
+
+            window.requestAnimationFrame(predictWebcam);
+        }
+    </script>
+
+</body>
+
+</html>
